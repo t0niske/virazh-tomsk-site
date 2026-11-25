@@ -33,6 +33,10 @@ final class Chat
     /** Сколько минут окно чата на сайте ждёт администратора после того, как бот его позвал. */
     public const WAIT_MINUTES = 60;
     public const RELEASE_TEXT = 'Администратор завершил разговор. Если появятся вопросы — пишите сюда, ответит помощник.';
+    /** Телефон «Авто-Вираж в Новосибирске» (страница /novosibirsk, справка помощника). */
+    public const NSK_PHONE = '+7 (383) 205-24-34';
+    /** Для ИИ: что делать с этой строкой, написано в content/chat-rules.txt (правило про строку «ГОРОД»). */
+    public const NSK_LINE = 'ГОРОД: посетитель пришёл на сайт со страницы «Авто-Вираж в Новосибирске» (/novosibirsk) или пишет с неё — скорее всего, он из Новосибирска.';
 
     private static ?object $model = null;
     private static bool $modelSet = false;
@@ -99,7 +103,7 @@ final class Chat
         // («не могу соединить с сотрудником», 17.11.2026). Сервер зовёт администратора сам.
         if (self::asksForHuman($message)) {
             $wasWaiting = self::waiting($chat, Clock::now());
-            $text = self::callText(Clock::now(), $wasWaiting);
+            $text = self::callText(Clock::now(), $wasWaiting, self::city($chat));
             self::add($chat, 'bot', $text, true);
             self::notifyOperator($chat);
 
@@ -155,13 +159,20 @@ final class Chat
         return (bool) preg_match('/оператор|администратор|менеджер|консультант|сотрудник|жив(ой|ого|ому|ым) человек|с человеком|позов(и|ите) человека|позвать человека|соедин(и|ите|ить)/u', $text);
     }
 
-    /** Ответ на просьбу позвать человека: в рабочее время — позвали, в нерабочее — когда ответят и как связаться. */
-    public static function callText(DateTimeImmutable $now, bool $alreadyCalled = false): string
+    /**
+     * Ответ на просьбу позвать человека: в рабочее время — позвали, в нерабочее — когда ответят и как связаться.
+     * $city = 'nsk' — посетитель пришёл со страницы Новосибирска: сначала телефон офиса в Новосибирске, затем томский.
+     */
+    public static function callText(DateTimeImmutable $now, bool $alreadyCalled = false, ?string $city = null): string
     {
         // под ответом окно чата само добавляет «оставьте номер в форме записи или позвоните» с кнопками
         if (!Schedule::fromSettings()->isOpen($now)) {
+            $tomsk = Phone::format(Settings::get('school_phone'));
+
             return 'Сейчас нерабочее время: администратор ответит в рабочие часы (' . self::hoursText() . '). '
-                . 'Телефон в Томске — ' . Phone::format(Settings::get('school_phone')) . '.';
+                . ($city === 'nsk'
+                    ? 'Телефон офиса в Новосибирске — ' . self::NSK_PHONE . ', в Томске — ' . $tomsk . '.'
+                    : 'Телефон в Томске — ' . $tomsk . '.');
         }
 
         return $alreadyCalled
@@ -279,7 +290,10 @@ final class Chat
         $stmt->execute([$chatRef]);
         $history = array_reverse($stmt->fetchAll());
 
-        $messages = [['role' => 'system', 'content' => self::systemPrompt() . "\n\n" . self::statusLine(Clock::now())]];
+        // строки «СЕЙЧАС» и «ГОРОД» — в самом конце: начало справки одинаково весь день, DeepSeek его кэширует
+        $chat = self::find($chatRef);
+        $context = self::statusLine(Clock::now()) . ($chat !== null && self::city($chat) === 'nsk' ? "\n" . self::NSK_LINE : '');
+        $messages = [['role' => 'system', 'content' => self::systemPrompt() . "\n\n" . $context]];
 
         foreach ($history as $row) {
             $messages[] = match ($row['role']) {
@@ -291,6 +305,37 @@ final class Chat
         }
 
         return $messages;
+    }
+
+    /**
+     * Город по заходу, с которого пишет посетитель (cookie sd_sid → visits): 'nsk' — первая страница захода
+     * или последняя открытая (с неё, скорее всего, и пишут) — страница Новосибирска; иначе null — Томск, как всегда.
+     */
+    public static function city(array $chat): ?string
+    {
+        $sid = $chat['visit_id'] ?? null;
+
+        if (!is_string($sid) || $sid === '') {
+            return null;
+        }
+
+        $stmt = Db::pdo()->prepare('SELECT v.landing, (SELECT p.path FROM visit_pages p WHERE p.visit_id = v.id ORDER BY p.id DESC LIMIT 1) AS last_path
+            FROM visits v WHERE v.sid = ?');
+        $stmt->execute([$sid]);
+        $row = $stmt->fetch();
+
+        if ($row === false) {
+            return null;
+        }
+
+        foreach ([$row['landing'], $row['last_path']] as $path) {
+            // путь страницы, как его шлёт счётчик: /novosibirsk?utm_source=…
+            if (preg_match('~^/novosibirsk(?:/|$)~', (string) parse_url((string) $path, PHP_URL_PATH))) {
+                return 'nsk';
+            }
+        }
+
+        return null;
     }
 
     /** Справка для ИИ: правила и факты с сайта (Knowledge); пустая строка — справки нет, чат не отвечает. */

@@ -305,3 +305,36 @@ test('Чат: запоминает, с какого захода пишет по
     Chat::handle('chatWindowNOCOOKIEAAAA', 'Привет', '10.10.10.11', ['vid' => 'плохое значение', 'sid' => null]);
     eq(null, Chat::findByChatId('chatWindowNOCOOKIEAAAA')['visitor_id'], 'мусор в cookie не сохраняется');
 });
+
+test('Чат: пришёл со страницы Новосибирска — ИИ знает город, ночью первым телефон Новосибирска', function (): void {
+    $pdo = Db::pdo();
+    $visit = static function (string $sid, string $landing, array $pages) use ($pdo): void {
+        $pdo->prepare("INSERT INTO visits (sid, vid, started_at, last_at, landing) VALUES (?, 'visitorNSKAAAAAAAAAAAA', '2026-11-24 21:30:00', '2026-11-24 21:30:00', ?)")->execute([$sid, $landing]);
+        $id = (int) $pdo->lastInsertId();
+        foreach ($pages as $i => $path) {
+            $pdo->prepare("INSERT INTO visit_pages (visit_id, pid, path, opened_at) VALUES (?, ?, ?, '2026-11-24 21:30:00')")->execute([$id, "p$i", $path]);
+        }
+    };
+    $visit('visitNSKLANDINGAAAAAAA', '/novosibirsk?utm_source=yandex', ['/novosibirsk?utm_source=yandex', '/tseny/tseny-tomsk']);
+    $visit('visitNSKLASTPAGEAAAAAA', '/', ['/', '/novosibirsk']);
+    $visit('visitTOMSKAAAAAAAAAAAA', '/', ['/novosibirsk', '/tseny/tseny-tomsk']);
+
+    eq('nsk', Chat::city(['visit_id' => 'visitNSKLANDINGAAAAAAA']), 'зашёл на сайт со страницы Новосибирска');
+    eq('nsk', Chat::city(['visit_id' => 'visitNSKLASTPAGEAAAAAA']), 'пишет со страницы Новосибирска');
+    eq(null, Chat::city(['visit_id' => 'visitTOMSKAAAAAAAAAAAA']), 'заглянул на Новосибирск и ушёл — Томск');
+    eq(null, Chat::city(['visit_id' => null]), 'без cookie — Томск');
+    eq(null, Chat::city(['visit_id' => 'visitNETTAKOGOAAAAAAAA']), 'захода нет в базе — Томск');
+
+    $model = fakeModel('В Новосибирске категория B — 65 100 ₽. Вы из Новосибирска?');
+    Clock::set('2026-11-24 12:00:00');
+    Chat::handle('chatWindowNSKAAAAAAAAAA', 'Сколько стоит обучение?', '10.11.11.11', ['vid' => 'visitorNSKAAAAAAAAAAAA', 'sid' => 'visitNSKLANDINGAAAAAAA']);
+    ok(str_ends_with($model->requests[0][0]['content'], "\n" . Chat::NSK_LINE), 'строка «ГОРОД» — в конце справки');
+    ok(str_contains($model->requests[0][0]['content'], 'Строка «ГОРОД» про Новосибирск значит'), 'правило для ИИ');
+
+    Chat::handle('chatWindowTOMSKAAAAAAAA', 'Сколько стоит обучение?', '10.11.11.12', ['vid' => 'visitorNSKAAAAAAAAAAAA', 'sid' => 'visitTOMSKAAAAAAAAAAAA']);
+    ok(!str_contains($model->requests[1][0]['content'], 'ГОРОД: '), 'посетителю из Томска строки нет');
+
+    Clock::set('2026-11-24 21:30:00');
+    [, $night] = Chat::handle('chatWindowNSKNIGHTAAAAA', 'Позовите человека', '10.11.11.13', ['vid' => 'visitorNSKAAAAAAAAAAAA', 'sid' => 'visitNSKLANDINGAAAAAAA']);
+    ok(str_contains($night['reply'], 'Телефон офиса в Новосибирске — +7 (383) 205-24-34, в Томске — '), $night['reply']);
+});
